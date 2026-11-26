@@ -24,7 +24,7 @@ const SourcePanel = memo(function SourcePanel({
         <label
           className="upload-button"
           htmlFor="document-upload"
-          style={{ background: 'var(--green)', color: 'white' }}
+          style={{ background: 'var(--green)', color: 'black' }}
         >
           + Tải File
         </label>

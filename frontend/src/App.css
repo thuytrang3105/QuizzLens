@@ -278,7 +278,7 @@ select {
 	border-radius: 11px;
 	padding: 13px 20px;
 	background: var(--ink);
-	color: white;
+	color: rgb(92, 76, 208);
 	font-weight: 700;
 	transition: transform .2s, background .2s;
 }
@@ -286,6 +286,7 @@ select {
 .btn-generate:hover:not(:disabled) {
 	background: var(--green);
 	transform: translateY(-1px);
+	color: rgb(216, 214, 227);
 }
 
 .btn-generate:disabled {

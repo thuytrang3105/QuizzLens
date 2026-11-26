@@ -17,7 +17,22 @@
 
   font: 18px/145% var(--sans);
   letter-spacing: 0.18px;
-  color-scheme: light dark;
+  color-scheme: light;
   color: var(--text);
-  #root { min-height: 100vh; }
   font-synthesis: none;
+}
+
+html {
+  min-height: 100%;
+  background: #eef5f1;
+  color-scheme: light;
+}
+
+body {
+  min-height: 100vh;
+  background: #eef5f1;
+}
+
+#root {
+  min-height: 100vh;
+  background: #eef5f1;
