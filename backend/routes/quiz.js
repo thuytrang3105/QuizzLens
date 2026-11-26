@@ -1,22 +1,65 @@
 const express = require('express');
 const router = express.Router();
-const crypto = require('crypto');
-const { GoogleGenAI } = require('@google/genai');
 const multer = require('multer');
 const { PDFParse } = require('pdf-parse');
 const mammoth = require('mammoth');
+const axios = require('axios');
+const cheerio = require('cheerio');
+const {
+    MAX_CONTENT_LENGTH,
+    normalizeContent,
+    getErrorStatus,
+    generateQuiz,
+    generateQuizStream
+} = require('../services/quizGenerator');
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 20 * 1024 * 1024 }
 });
-const axios = require('axios');
-const cheerio = require('cheerio');
-const responseCache = new Map();
-const CACHE_TTL_MS = 15 * 60 * 1000;
-const MAX_CACHE_ITEMS = 50;
-const MAX_CONTENT_LENGTH = 50000;
+
+function trimToMaxLength(rawText) {
+    const cleaned = String(rawText || '').trim();
+    const originalLength = cleaned.length;
+    const truncated = originalLength > MAX_CONTENT_LENGTH;
+    return {
+        text: truncated ? cleaned.slice(0, MAX_CONTENT_LENGTH) : cleaned,
+        originalLength,
+        truncated
+    };
+}
+
+function formatAiError(error, fallbackMsg = 'Lỗi AI') {
+    const status = getErrorStatus(error);
+    const message = status === 429 || status === 503
+        ? 'AI đang quá tải (Free Tier). Vui lòng thử lại sau ít giây.'
+        : (error?.message || fallbackMsg);
+    return { status: status === 429 || status === 503 ? status : 500, message };
+}
+
+function initSse(res) {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+}
+
+function sendSseEvent(res, payload) {
+    if (res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+function bindAbortController(req, res) {
+    const controller = new AbortController();
+    const abort = () => {
+        if (!controller.signal.aborted) controller.abort();
+    };
+    req.on('aborted', abort);
+    res.on('close', () => {
+        if (!res.writableEnded) abort();
+    });
+    return controller;
+}
 
 // API: Cào dữ liệu từ Link URL
 router.post('/scrape-url', async (req, res) => {
@@ -24,29 +67,24 @@ router.post('/scrape-url', async (req, res) => {
     if (!url) return res.status(400).json({ success: false, message: 'Vui lòng cung cấp URL.' });
 
     try {
-        // Tải mã nguồn HTML của trang web
         const response = await axios.get(url, {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
             timeout: 15000,
             maxContentLength: 5 * 1024 * 1024
         });
-        
-        // Dùng cheerio bóc tách nội dung
-        const $ = cheerio.load(response.data);
-        
-        // Xóa bỏ các thẻ không chứa nội dung chính (menu, quảng cáo, script...)
-        $('script, style, nav, footer, header, aside, button').remove();
-        
-        // Lấy chữ và dọn dẹp khoảng trắng thừa
-        let text = $('body').text().replace(/\s+/g, ' ').trim();
 
-        if (!text || text.length < 50) {
+        const $ = cheerio.load(response.data);
+        $('script, style, nav, footer, header, aside, button').remove();
+        const rawText = $('body').text().replace(/\s+/g, ' ').trim();
+
+        if (!rawText || rawText.length < 50) {
             return res.status(422).json({ success: false, message: 'Không tìm thấy nội dung văn bản hợp lệ trong link này.' });
         }
 
-        res.json({ success: true, text: text });
+        const { text, originalLength, truncated } = trimToMaxLength(rawText);
+        res.json({ success: true, text, originalLength, truncated });
     } catch (error) {
-        console.error("Lỗi đọc URL:", error.message);
+        console.error('Lỗi đọc URL:', error.message);
         res.status(500).json({ success: false, message: 'Web này chặn AI đọc tự động hoặc link bị lỗi. Vui lòng copy thủ công.' });
     }
 });
@@ -59,19 +97,19 @@ async function handleDocumentUpload(req, res) {
 
     try {
         const extension = req.file.originalname.toLowerCase().split('.').pop();
-        let text;
+        let rawText;
 
         if (extension === 'pdf') {
             const parser = new PDFParse({ data: req.file.buffer });
             try {
                 const data = await parser.getText();
-                text = data.text;
+                rawText = data.text;
             } finally {
                 await parser.destroy();
             }
         } else if (extension === 'docx') {
             const data = await mammoth.extractRawText({ buffer: req.file.buffer });
-            text = data.value;
+            rawText = data.value;
         } else {
             return res.status(400).json({
                 success: false,
@@ -79,62 +117,16 @@ async function handleDocumentUpload(req, res) {
             });
         }
 
-        if (!text?.trim()) {
+        if (!rawText?.trim()) {
             return res.status(422).json({ success: false, message: 'File không có nội dung văn bản để đọc.' });
         }
 
-        res.json({ success: true, text: text.trim(), fileName: req.file.originalname });
+        const { text, originalLength, truncated } = trimToMaxLength(rawText);
+        res.json({ success: true, text, fileName: req.file.originalname, originalLength, truncated });
     } catch (error) {
-        console.error("Lỗi đọc tài liệu:", error);
+        console.error('Lỗi đọc tài liệu:', error);
         res.status(500).json({ success: false, message: 'Không thể đọc file này. Hãy thử file PDF/DOCX khác.' });
     }
-}
-
-const modelName = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-
-function normalizeContent(content) {
-    return String(content || '').replace(/\s+/g, ' ').trim();
-}
-
-function getCacheKey(prompt) {
-    return crypto.createHash('sha256').update(`${modelName}:${prompt}`).digest('hex');
-}
-
-function getErrorStatus(error) {
-    const status = Number(error.status || error.code || error?.response?.status);
-    if (Number.isFinite(status) && status > 0) return status;
-    return /UNAVAILABLE|high demand|overload/i.test(error.message || '') ? 503 : 500;
-}
-
-async function generateJson(prompt) {
-    const cacheKey = getCacheKey(prompt);
-    const cached = responseCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached.value;
-    responseCache.delete(cacheKey);
-
-    let lastError;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-            const response = await ai.models.generateContent({
-                model: modelName,
-                contents: prompt,
-                config: { responseMimeType: 'application/json' }
-            });
-            const rawText = typeof response.text === 'function' ? response.text() : response.text;
-            const value = JSON.parse(rawText);
-            if (responseCache.size >= MAX_CACHE_ITEMS) {
-                responseCache.delete(responseCache.keys().next().value);
-            }
-            responseCache.set(cacheKey, { value, expiresAt: Date.now() + CACHE_TTL_MS });
-            return value;
-        } catch (error) {
-            lastError = error;
-            const status = getErrorStatus(error);
-            if (![429, 500, 502, 503, 504].includes(Number(status)) || attempt === 2) throw error;
-            await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
-        }
-    }
-    throw lastError;
 }
 
 router.post('/upload-document', upload.single('file'), handleDocumentUpload);
@@ -144,63 +136,142 @@ router.post('/upload-pdf', upload.single('file'), async (req, res) => {
     return handleDocumentUpload(req, res);
 });
 
-// 2. API: Chế độ NCKH (Chạy lần lượt 2 prompt để giảm tải model)
-router.post('/generate-research', async (req, res) => {
-    const { quantity, level } = req.body;
-    const content = normalizeContent(req.body.content);
+function validateContent(rawContent, res) {
+    const content = normalizeContent(rawContent);
     if (!content || content.length > MAX_CONTENT_LENGTH) {
-        return res.status(413).json({ success: false, message: `Nội dung phải có từ 1 đến ${MAX_CONTENT_LENGTH.toLocaleString('vi-VN')} ký tự.` });
+        res.status(413).json({
+            success: false,
+            message: `Nội dung phải có từ 1 đến ${MAX_CONTENT_LENGTH.toLocaleString('vi-VN')} ký tự.`
+        });
+        return null;
     }
+    return content;
+}
 
-    // Prompt A (Cơ bản - Thường hay bịa hoặc câu hỏi nông)
-    const promptA = `Tạo ${quantity} câu hỏi trắc nghiệm mức độ ${level} từ văn bản sau. Trả về format JSON chứa mảng các object gồm: question, options (mảng 4 phần tử), answer, explanation, level. Văn bản: ${content}`;
+// SSE Streaming: Chế độ thường
+router.post('/generate-stream', async (req, res) => {
+    const { quantity, level } = req.body;
+    const content = validateContent(req.body.content, res);
+    if (!content) return;
 
-    // Prompt B (Nâng cao - Đóng vai chuyên gia, suy luận từng bước)
-    const promptB = `Bạn là một chuyên gia giáo dục xuất sắc. Hãy đọc kỹ văn bản và tạo ra ${quantity} câu hỏi trắc nghiệm ở mức độ ${level}.
-    YÊU CẦU NGHIÊM NGẶT:
-    1. Câu hỏi phải bám sát nội dung, tuyệt đối không bịa thông tin ngoài văn bản.
-    2. Các lựa chọn sai (distractors) phải logic, có tính đánh đố, dễ gây nhầm lẫn nếu học sinh không hiểu bài.
-    3. Lời giải thích phải chi tiết, trích dẫn ý trong văn bản.
-    4. CHỈ TRẢ VỀ JSON FORMAT mảng các object chứa: question, options (mảng 4 phần tử), answer, explanation, level. Không có text thừa.
-    Văn bản tài liệu: ${content}`;
+    initSse(res);
+    const controller = bindAbortController(req, res);
 
     try {
-        const questionsA = await generateJson(promptA);
-        const questionsB = await generateJson(promptB);
-
-        res.json({
-            success: true,
-            questionsA,
-            questionsB
+        const questions = await generateQuizStream({
+            content,
+            quantity,
+            level,
+            variant: 'standard',
+            signal: controller.signal,
+            onMeta: (meta) => sendSseEvent(res, { type: 'meta', ...meta }),
+            onQuestion: (question) => sendSseEvent(res, { type: 'question', question })
         });
+        if (!controller.signal.aborted) {
+            sendSseEvent(res, { type: 'done', count: questions.length });
+        }
     } catch (error) {
-        console.error("Lỗi khi chạy NCKH:", error);
-        const status = getErrorStatus(error);
-        const message = status === 429 || status === 503
-            ? 'AI đang quá tải. Vui lòng thử lại sau ít giây.'
-            : (error.message || 'Lỗi tạo câu hỏi');
-        res.status(status === 429 || status === 503 ? status : 500).json({ success: false, message });
+        if (!controller.signal.aborted) {
+            console.error('Lỗi stream tạo câu hỏi:', error);
+            const { message } = formatAiError(error, 'Lỗi AI');
+            sendSseEvent(res, { type: 'error', message });
+        }
+    } finally {
+        if (!res.writableEnded) res.end();
     }
 });
 
-// 3. API: Chế độ thường (Giữ nguyên)
+// SSE Streaming: Chế độ NCKH A/B chạy song song
+router.post('/generate-research-stream', async (req, res) => {
+    const { quantity, level } = req.body;
+    const content = validateContent(req.body.content, res);
+    if (!content) return;
+
+    initSse(res);
+    const controller = bindAbortController(req, res);
+
+    try {
+        sendSseEvent(res, { type: 'meta', total: Number(quantity) || 10, mode: 'research' });
+
+        const [resA, resB] = await Promise.allSettled([
+            generateQuizStream({
+                content,
+                quantity,
+                level,
+                variant: 'research_a',
+                signal: controller.signal,
+                onQuestion: (question) => sendSseEvent(res, { type: 'question', column: 'A', question })
+            }).then((items) => {
+                sendSseEvent(res, { type: 'columnDone', column: 'A', count: items.length });
+                return items;
+            }),
+            generateQuizStream({
+                content,
+                quantity,
+                level,
+                variant: 'research_b',
+                signal: controller.signal,
+                onQuestion: (question) => sendSseEvent(res, { type: 'question', column: 'B', question })
+            }).then((items) => {
+                sendSseEvent(res, { type: 'columnDone', column: 'B', count: items.length });
+                return items;
+            })
+        ]);
+
+        if (!controller.signal.aborted) {
+            if (resA.status === 'rejected' && resB.status === 'rejected') {
+                const { message } = formatAiError(resB.reason || resA.reason, 'Lỗi tạo câu hỏi');
+                sendSseEvent(res, { type: 'error', message });
+            } else {
+                const warnings = [];
+                if (resA.status === 'rejected') warnings.push(`Phương pháp A lỗi: ${formatAiError(resA.reason).message}`);
+                if (resB.status === 'rejected') warnings.push(`Phương pháp B lỗi: ${formatAiError(resB.reason).message}`);
+                sendSseEvent(res, { type: 'done', warnings });
+            }
+        }
+    } catch (error) {
+        if (!controller.signal.aborted) {
+            console.error('Lỗi stream NCKH:', error);
+            const { message } = formatAiError(error, 'Lỗi tạo câu hỏi');
+            sendSseEvent(res, { type: 'error', message });
+        }
+    } finally {
+        if (!res.writableEnded) res.end();
+    }
+});
+
+// API: Chế độ NCKH (Non-stream tương thích ngược, chạy song song A & B)
+router.post('/generate-research', async (req, res) => {
+    const { quantity, level } = req.body;
+    const content = validateContent(req.body.content, res);
+    if (!content) return;
+
+    try {
+        const [questionsA, questionsB] = await Promise.all([
+            generateQuiz({ content, quantity, level, variant: 'research_a' }),
+            generateQuiz({ content, quantity, level, variant: 'research_b' })
+        ]);
+        res.json({ success: true, questionsA, questionsB });
+    } catch (error) {
+        console.error('Lỗi khi chạy NCKH:', error);
+        const { status, message } = formatAiError(error, 'Lỗi tạo câu hỏi');
+        res.status(status).json({ success: false, message });
+    }
+});
+
+// API: Chế độ thường (Non-stream tương thích ngược)
 router.post('/generate', async (req, res) => {
     const { quantity, level } = req.body;
-    const content = normalizeContent(req.body.content);
-    if (!content || content.length > MAX_CONTENT_LENGTH) {
-        return res.status(413).json({ success: false, message: `Nội dung phải có từ 1 đến ${MAX_CONTENT_LENGTH.toLocaleString('vi-VN')} ký tự.` });
-    }
-    const prompt = `Tạo ${quantity} câu hỏi trắc nghiệm mức độ ${level} từ văn bản sau. Trả về dạng JSON format. Yêu cầu: 4 lựa chọn, chỉ định đáp án đúng, có giải thích. Văn bản: ${content}`;
+    const content = validateContent(req.body.content, res);
+    if (!content) return;
+
     try {
-        const questions = await generateJson(prompt);
+        const questions = await generateQuiz({ content, quantity, level, variant: 'standard' });
         res.json({ success: true, questions });
     } catch (error) {
-        console.error("Lỗi khi tạo câu hỏi:", error);
-        const status = getErrorStatus(error);
-        const message = status === 429 || status === 503
-            ? 'AI đang quá tải. Vui lòng thử lại sau ít giây.'
-            : (error.message || 'Lỗi AI');
-        res.status(status === 429 || status === 503 ? status : 500).json({ success: false, message });
+        console.error('Lỗi khi tạo câu hỏi:', error);
+        const { status, message } = formatAiError(error, 'Lỗi AI');
+        res.status(status).json({ success: false, message });
     }
 });
 
